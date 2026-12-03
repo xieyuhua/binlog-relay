@@ -282,9 +282,14 @@ function run_check(array $config): int
             $r->auth((string)$cfg['password']);
         }
         $r->ping();
+        $defaultType = BinlogRelay\Queue\RedisQueue::normalizeType((string)($cfg['type'] ?? 'stream'));
         $topics = $cfg['topics'] ?? [['stream' => $cfg['stream'] ?? 'binlog:events']];
+        $targets = array_map(static function (array $t) use ($defaultType): string {
+            $type = isset($t['type']) ? BinlogRelay\Queue\RedisQueue::normalizeType((string)$t['type']) : $defaultType;
+            return $type . ':' . ($t['stream'] ?? '');
+        }, $topics);
         $check->ok('Redis 连接成功')
-            ->ok('写入目标：' . implode(', ', array_column($topics, 'stream')));
+            ->ok('写入目标：' . implode(', ', $targets));
     } catch (Throwable $e) {
         $check->fail('Redis：' . $e->getMessage());
     }
@@ -442,7 +447,8 @@ binlog2redis · binlog → Redis Stream 单文件服务
   RELAY_TABLES            只订阅的表
   RELAY_ONLY_CONFIGURED   1 = 只处理 tables/columns 里配置过的表
   RELAY_REDIS_HOST / RELAY_REDIS_PORT / RELAY_REDIS_PASSWORD / RELAY_REDIS_DB
-  RELAY_STREAM            目标 stream，默认 binlog:events
+  RELAY_QUEUE_TYPE        stream | list，默认 stream
+  RELAY_STREAM            目标队列名，默认 binlog:events
   RELAY_CHECKPOINT        file | redis
   RELAY_LOG_LEVEL         debug | info | warning | error
 

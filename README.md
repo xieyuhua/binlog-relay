@@ -135,6 +135,8 @@ mysql -e "INSERT INTO demo.orders VALUES (1, 99.50, 'new')"
 | `RELAY_CHECKPOINT_EVERY` | 100 | 每 N 个事件落盘一次 |
 | `RELAY_CHECKPOINT_SECONDS` | 1.0 | 或每 N 秒落盘一次 |
 | `RELAY_FILE_FSYNC` | 0 | 点位文件是否 fsync；默认关闭（慢 1000 倍），需要更强持久性时开启 |
+| `RELAY_QUEUE_TYPE` | stream | 输出队列类型：`stream`（有 consumer group / ACK）或 `list`（BRPOPLPUSH 可靠消费） |
+| `RELAY_STREAM` | binlog:events | 队列名（stream 或 list 均适用） |
 | `RELAY_BATCH_SIZE` | 200 | 每批交给 handler 的变更数 |
 | `RELAY_LOG_LEVEL` | info | debug/info/warn/error |
 | `RELAY_LOG_FILE` | 空 | 空则打 stderr |
@@ -929,6 +931,63 @@ CONSUMER_STREAM=topic:search php bin/consumer status
 
 `MultiStreamHandler` 的实测开销：一条变更命中 4 个 topic 时，多出 3 次 XADD 的 CPU 开销，
 但因为走同一个 pipeline，网络往返仍是 1 次，整体吞吐相比单 topic 下降约 10–15%。
+
+---
+
+## 16.7 队列类型：Stream 还是 List
+
+生产端和消费端都支持 **Redis Stream** 和 **Redis List** 两种队列，通过配置切换，两端必须一致。
+
+### 配置
+
+```php
+// 生产端 config/relay.php 或 config/binlog2redis.php
+'redis' => [
+    'type'   => env('RELAY_QUEUE_TYPE', 'stream'),   // stream | list
+    'stream' => env('RELAY_STREAM', 'binlog:events'),
+    // 多 topic 时可逐条覆盖：['stream' => 'topic:stock', 'type' => 'list', ...]
+],
+
+// 消费端 config/consumer.php
+'queue' => [
+    'type'       => env('CONSUMER_QUEUE_TYPE', 'stream'),
+    'processing' => env('CONSUMER_PROCESSING_KEY', ''),   // 空则默认 <queue>:processing
+],
+```
+
+### 语义对比
+
+| | Stream（默认） | List |
+|---|---|---|
+| 写入 | `XADD MAXLEN ~ N` | `LPUSH` + `LTRIM` |
+| 读取 | `XREADGROUP` | `BRPOPLPUSH` 到 `<queue>:processing` |
+| 确认 | `XACK` | 从 processing `LREM` |
+| 崩溃恢复 | `XAUTOCLAIM` 接管 pending | 启动时把 processing 搬回主队列 |
+| 多消费者分摊 | ✅ consumer group | ❌ 单实例（多个消费者会各取各的） |
+| 消息 ID | Redis 生成 `时间戳-序号` | 客户端内部计数（无外部 ID） |
+| 积压查询 | `XLEN` + `XPENDING` | `LLEN` 主队列 + `LLEN processing` |
+
+### 怎么选
+
+- **要多个消费者分摊、要看 pending/lag 明细 → Stream**（推荐默认）
+- **目标端只认 List（如已有的 `BRPOP` 消费脚本）、或想用最简单的结构 → List**
+- 两者都是**至少一次**语义，崩溃只会重放，下游按 `pk` 幂等即可
+
+### 命令差异
+
+```bash
+# stream
+consumer create-group          # 需要建 consumer group
+consumer groups                # 查看 group 明细
+
+# list
+consumer create-group          # 空操作（提示无需 group）
+consumer status                # 长度 / processing / lag
+consumer retry-dlq             # 死信也是 List，自动按类型重投
+```
+
+> List 模式的「处理中」列表默认是 `<queue>:processing`，可用 `CONSUMER_PROCESSING_KEY` 自定义。
+> 进程崩溃后重启会自动把它搬回主队列重新消费，不会丢消息。
 
 ---
 

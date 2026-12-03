@@ -6,6 +6,7 @@ namespace BinlogRelay\Handler;
 
 use BinlogRelay\Event\Change;
 use BinlogRelay\Queue\Message;
+use BinlogRelay\Queue\RedisQueue;
 use Redis;
 use RuntimeException;
 
@@ -35,7 +36,7 @@ final class MultiStreamHandler implements HandlerInterface
     private const MAX_LEN_APPROX = 200000;
 
     private Redis $redis;
-    /** @var list<array{stream:string,tables:list<string>,ops:list<string>,databases:list<string>,labels:array<string,string>}> */
+    /** @var list<array{stream:string,tables:list<string>,ops:list<string>,databases:list<string>,labels:array<string,string>,type:string}> */
     private array $routes;
 
     public function __construct(array $routes, ?Redis $redis = null, array $redisConfig = [])
@@ -56,6 +57,8 @@ final class MultiStreamHandler implements HandlerInterface
                 'ops'       => array_map('strval', (array)($r['ops'] ?? [])),
                 'databases' => array_map('strval', (array)($r['databases'] ?? [])),
                 'labels'    => $labels,
+                // 每条规则可单独指定 stream/list，默认 stream
+                'type'      => RedisQueue::normalizeType((string)($r['type'] ?? 'stream')),
             ];
         }, $routes);
 
@@ -95,7 +98,7 @@ final class MultiStreamHandler implements HandlerInterface
         foreach ($changes as $c) {
             foreach ($this->routes as $route) {
                 if ($this->matches($route, $c)) {
-                    $plan[] = [$route['stream'], Message::fromChange($c, $route['labels'])];
+                    $plan[] = [$route['stream'], $route['type'], Message::fromChange($c, $route['labels'])];
                 }
             }
         }
@@ -105,13 +108,13 @@ final class MultiStreamHandler implements HandlerInterface
         }
 
         $this->redis->multi(Redis::PIPELINE);
-        foreach ($plan as [$stream, $fields]) {
-            $this->redis->xAdd($stream, '*', $fields, self::MAX_LEN_APPROX, true);
+        foreach ($plan as [$stream, $type, $fields]) {
+            RedisQueue::push($this->redis, $stream, $fields, $type, self::MAX_LEN_APPROX);
         }
         $result = $this->redis->exec();
 
         if (!is_array($result) || in_array(false, $result, true)) {
-            throw new RuntimeException('fanout XADD 失败，Redis 可能不可用或内存已满');
+            throw new RuntimeException('fanout 写入失败，Redis 可能不可用或内存已满');
         }
     }
 

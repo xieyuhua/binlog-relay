@@ -241,12 +241,7 @@ final class Consumer
                 $fields['source'] = $this->streamName;
                 $fields['failed_at'] = date('c');
 
-                // Redis Stream 只接受标量，全部转字符串
-                foreach ($fields as $k => $v) {
-                    if (!is_scalar($v) && $v !== null) {
-                        $fields[$k] = json_encode($v, JSON_UNESCAPED_UNICODE) ?: '';
-                    }
-                }
+                // 此时字段已全部是标量：Stream 直接 XADD，List 由 add() 整体序列化
                 $this->stream->add($this->deadLetterStream, $fields);
             }
             $this->ack($batch);

@@ -27,6 +27,11 @@ final class RedisStreamClient implements StreamInterface
         return $this->redis;
     }
 
+    public function type(): string
+    {
+        return 'stream';
+    }
+
     public function ensureGroup(string $stream, string $group): void
     {
         try {

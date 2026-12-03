@@ -115,32 +115,42 @@ function cmd_once(array $config, float $seconds): void
 function cmd_status(array $config): void
 {
     $redis = redis($config);
-    $client = new BinlogRelay\Consumer\RedisStreamClient($redis);
+    $client = queue_client($config, $redis);
     $stream = $config['stream'];
     $group = $config['group'];
+    $type = queue_type($config);
 
     $info = $client->lag($stream, $group);
-    echo "stream : {$stream}\n";
-    echo "group  : {$group}\n";
+    $groupText = $type === 'list' ? '-' : $group;
+    echo "type   : {$type}\n";
+    echo "queue  : {$stream}\n";
+    echo "group  : {$groupText}\n";
     echo "长度   : {$info['stream_len']}\n";
-    echo "pending: {$info['pending']}（已投递未 ACK）\n";
+    echo "pending: {$info['pending']}（已取出未 ACK）\n";
     echo "lag    : {$info['lag']}\n";
 
-    $pending = $redis->xPending($stream, $group);
-    if (is_array($pending) && isset($pending['consumers']) && is_array($pending['consumers'])) {
-        echo "消费者 :\n";
-        foreach ($pending['consumers'] as $c) {
-            printf("  - %-32s pending=%d idle=%s\n",
-                $c['name'] ?? '?',
-                (int)($c['pending'] ?? 0),
-                isset($c['idle']) ? round($c['idle'] / 1000) . 's' : '-'
-            );
+    // Stream 才有 consumer group 明细，List 只看 processing 长度
+    if ($type !== 'list') {
+        $pending = $redis->xPending($stream, $group);
+        if (is_array($pending) && isset($pending['consumers']) && is_array($pending['consumers'])) {
+            echo "消费者 :\n";
+            foreach ($pending['consumers'] as $c) {
+                printf("  - %-32s pending=%d idle=%s\n",
+                    $c['name'] ?? '?',
+                    (int)($c['pending'] ?? 0),
+                    isset($c['idle']) ? round($c['idle'] / 1000) . 's' : '-'
+                );
+            }
         }
     }
 }
 
 function cmd_groups(array $config): void
 {
+    if (queue_type($config) === 'list') {
+        echo "list 队列没有 consumer group，使用 status 查看积压\n";
+        return;
+    }
     $redis = redis($config);
     $groups = $redis->xInfo('GROUPS', $config['stream']);
     if (!is_array($groups) || $groups === []) {
@@ -160,6 +170,10 @@ function cmd_groups(array $config): void
 
 function cmd_create_group(array $config): void
 {
+    if (queue_type($config) === 'list') {
+        echo "list 队列无需创建 group：{$config['stream']}\n";
+        return;
+    }
     build($config)->ensureGroup();
     echo "group 已就绪：{$config['stream']} / {$config['group']}\n";
 }
@@ -172,8 +186,31 @@ function cmd_retry_dlq(array $config, int $limit): void
         fwrite(STDERR, "未配置 dead_letter，无法重投\n");
         exit(2);
     }
+    $main = (string)$config['stream'];
 
-    // 直接按范围读取，不额外维护死信 consumer group
+    if (queue_type($config) === 'list') {
+        // 死信是 List，元素是 JSON 字符串
+        $items = $redis->lRange($dlq, 0, $limit - 1);
+        if (!is_array($items) || $items === []) {
+            echo "死信队列为空\n";
+            return;
+        }
+        $redis->multi(Redis::PIPELINE);
+        foreach ($items as $payload) {
+            $data = json_decode($payload, true);
+            if (!is_array($data)) {
+                continue;
+            }
+            unset($data['error'], $data['source'], $data['failed_at']);
+            $redis->lPush($main, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}');
+            $redis->lRem($dlq, $payload, 1);
+        }
+        $redis->exec();
+        echo '已重投 ' . count($items) . " 条并清空死信\n";
+        return;
+    }
+
+    // Stream：按范围读取，不额外维护死信 consumer group
     $entries = $redis->xRange($dlq, '-', '+', $limit);
     if (!is_array($entries) || $entries === []) {
         echo "死信队列为空\n";
@@ -183,7 +220,7 @@ function cmd_retry_dlq(array $config, int $limit): void
     $redis->multi(Redis::PIPELINE);
     foreach ($entries as $id => $fields) {
         unset($fields['error'], $fields['source'], $fields['failed_at']);
-        $redis->xAdd($config['stream'], '*', $fields);
+        $redis->xAdd($main, '*', $fields);
     }
     $redis->exec();
 
@@ -226,6 +263,20 @@ function cmd_check(array $config): void
 
 /* ===================== 工具 ===================== */
 
+/** 队列类型：stream（默认）| list */
+function queue_type(array $config): string
+{
+    $t = strtolower((string)($config['queue']['type'] ?? 'stream'));
+    return $t === 'list' ? 'list' : 'stream';
+}
+
+function queue_client(array $config, Redis $redis): BinlogRelay\Consumer\StreamInterface
+{
+    return queue_type($config) === 'list'
+        ? new BinlogRelay\Consumer\RedisListClient($redis, (string)($config['queue']['processing'] ?? ''))
+        : new BinlogRelay\Consumer\RedisStreamClient($redis);
+}
+
 function build(array $config): Consumer
 {
     $logger = new Logger(
@@ -233,8 +284,10 @@ function build(array $config): Consumer
         (string)($config['log']['file'] ?? '')
     );
 
+    $client = queue_client($config, redis($config));
+
     return new Consumer(
-        new BinlogRelay\Consumer\RedisStreamClient(redis($config)),
+        $client,
         SinkFactory::make($config['sink']),
         $logger,
         (string)$config['stream'],
@@ -309,13 +362,15 @@ binlog-relay consumer · Redis Stream 消费端
 
 环境变量：
   CONSUMER_CONFIG         配置文件路径（默认 ./config/consumer.php）
+  CONSUMER_QUEUE_TYPE     stream | list，默认 stream（需与生产端一致）
   CONSUMER_STREAM         队列名，默认 binlog:events
-  CONSUMER_GROUP          consumer group，默认 cg:default
+  CONSUMER_GROUP          consumer group（仅 stream），默认 cg:default
+  CONSUMER_PROCESSING_KEY list 处理中列表名，默认 <queue>:processing
   CONSUMER_NAME           消费者名，默认 主机名-进程号
   CONSUMER_SINK           http | tcp | mysql | clickhouse | elasticsearch
   CONSUMER_BATCH          批量大小，默认 500
   CONSUMER_MAX_RETRIES    失败重试次数，默认 5
-  CONSUMER_DLQ            死信 stream，默认 binlog:events:dead
+  CONSUMER_DLQ            死信队列，默认 binlog:events:dead
 
 TXT;
 }

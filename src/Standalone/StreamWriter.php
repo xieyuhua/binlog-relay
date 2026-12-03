@@ -7,6 +7,7 @@ namespace BinlogRelay\Standalone;
 use BinlogRelay\Event\Change;
 use BinlogRelay\Handler\HandlerInterface;
 use BinlogRelay\Queue\Message;
+use BinlogRelay\Queue\RedisQueue;
 use BinlogRelay\Support\Logger;
 use Redis;
 use RuntimeException;
@@ -20,7 +21,8 @@ use RuntimeException;
 final class StreamWriter implements HandlerInterface
 {
     private Redis $redis;
-    /** @var list<array{stream:string,tables:list<string>,ops:list<string>,databases:list<string>}> */
+    private string $queueType;
+    /** @var list<array{stream:string,tables:list<string>,ops:list<string>,databases:list<string>,labels:array<string,string>,type:string}> */
     private array $routes;
 
     public function __construct(private readonly array $config, private readonly Logger $logger)
@@ -41,11 +43,15 @@ final class StreamWriter implements HandlerInterface
             $this->redis->select($db);
         }
 
+        // 队列类型：stream | list。每个 topic 可单独覆盖
+        $this->queueType = RedisQueue::normalizeType((string)($cfg['type'] ?? 'stream'));
+
         $topics = $cfg['topics'] ?? [];
         if ($topics === []) {
             $topics = [['stream' => (string)($cfg['stream'] ?? 'binlog:events')]];
         }
-        $this->routes = array_map(static function (array $t): array {
+        $defaultType = $this->queueType;
+        $this->routes = array_map(static function (array $t) use ($defaultType): array {
             // labels：该 topic 专属静态标签，合并进消息顶层
             $labels = [];
             foreach ((array)($t['labels'] ?? []) as $k => $v) {
@@ -57,13 +63,18 @@ final class StreamWriter implements HandlerInterface
                 'ops'       => array_map('strval', (array)($t['ops'] ?? [])),
                 'databases' => array_map('strval', (array)($t['databases'] ?? [])),
                 'labels'    => $labels,
+                'type'      => isset($t['type']) ? RedisQueue::normalizeType((string)$t['type']) : $defaultType,
             ];
         }, $topics);
     }
 
     public function boot(): void
     {
-        $this->logger->info('写入目标：' . implode(', ', array_column($this->routes, 'stream')));
+        $targets = array_map(
+            static fn(array $r): string => $r['type'] . ':' . $r['stream'],
+            $this->routes
+        );
+        $this->logger->info('写入目标：' . implode(', ', $targets));
     }
 
     public function handle(array $changes): void
@@ -77,7 +88,7 @@ final class StreamWriter implements HandlerInterface
         foreach ($changes as $c) {
             foreach ($this->routes as $route) {
                 if ($this->matches($route, $c)) {
-                    $plan[] = [$route['stream'], Message::fromChange($c, $route['labels'])];
+                    $plan[] = [$route['stream'], $route['type'], Message::fromChange($c, $route['labels'])];
                 }
             }
         }
@@ -86,12 +97,12 @@ final class StreamWriter implements HandlerInterface
         }
 
         $this->redis->multi(Redis::PIPELINE);
-        foreach ($plan as [$stream, $fields]) {
-            $this->redis->xAdd($stream, '*', $fields, $maxLen, true);
+        foreach ($plan as [$stream, $type, $fields]) {
+            RedisQueue::push($this->redis, $stream, $fields, $type, $maxLen);
         }
         $result = $this->redis->exec();
         if (!is_array($result) || in_array(false, $result, true)) {
-            throw new RuntimeException('XADD 失败，Redis 不可用或内存已满');
+            throw new RuntimeException('写入队列失败，Redis 不可用或内存已满');
         }
     }
 

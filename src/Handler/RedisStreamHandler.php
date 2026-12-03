@@ -6,6 +6,7 @@ namespace BinlogRelay\Handler;
 
 use BinlogRelay\Event\Change;
 use BinlogRelay\Queue\Message;
+use BinlogRelay\Queue\RedisQueue;
 
 /**
  * 方式 A：把变更批量推进 Redis Stream（pipeline，一次 RTT）
@@ -23,10 +24,14 @@ final class RedisStreamHandler implements HandlerInterface
 
     private \Redis $redis;
 
+    private readonly string $queueType;
+
     public function __construct(
         private readonly string $stream = 'binlog:events',
         ?\Redis $redis = null,
+        string $type = 'stream',
     ) {
+        $this->queueType = RedisQueue::normalizeType($type);
         if ($redis !== null) {
             $this->redis = $redis;
             return;
@@ -56,12 +61,12 @@ final class RedisStreamHandler implements HandlerInterface
         // pipeline：整批一次网络往返
         $this->redis->multi(\Redis::PIPELINE);
         foreach ($changes as $c) {
-            $this->redis->xAdd(
+            RedisQueue::push(
+                $this->redis,
                 $this->stream,
-                '*',
                 Message::fromChange($c),
-                self::MAX_LEN_APPROX,
-                true
+                $this->queueType,
+                self::MAX_LEN_APPROX
             );
         }
         $result = $this->redis->exec();

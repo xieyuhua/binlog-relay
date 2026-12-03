@@ -14,6 +14,15 @@ return [
         'timeout'  => (float) env('RELAY_REDIS_TIMEOUT', 2.0),
     ],
 
+    // 队列类型：stream（默认）| list，需与生产端一致
+    //   stream：XREADGROUP + XACK，天然至少一次
+    //   list  ：BRPOPLPUSH 到 <queue>:processing，成功后 LREM（至少一次）
+    'queue' => [
+        'type'       => env('CONSUMER_QUEUE_TYPE', 'stream'),
+        // 处理中列表名，空则默认 <stream>:processing
+        'processing' => env('CONSUMER_PROCESSING_KEY', ''),
+    ],
+
     'stream' => env('CONSUMER_STREAM', 'binlog:events'),
 
     'group' => env('CONSUMER_GROUP', 'cg:default'),

@@ -52,6 +52,20 @@ check('消费端还原 before', $msg->before() === ['id' => 7, 'status' => 'new'
 check('消费端还原 tableKey', $msg->tableKey() === ['id']);
 check('消费端还原 pos', $msg->pos === 'mysql-bin.000012:4321');
 
+// 线格式：XADD 只接受标量，嵌套字段必须是 JSON 字符串，不能再是字面量 "Array"
+$wire = Message::toStreamFields($fields);
+$allScalar = true;
+foreach ($wire as $v) {
+    if (!is_string($v)) { $allScalar = false; break; }
+}
+check('线格式全部为字符串（可直接 XADD）', $allScalar);
+check('线格式 row 是 JSON 而非 Array', is_string($wire['row']) && str_starts_with($wire['row'], '{'));
+check('线格式 table_key 是 JSON 数组', is_string($wire['table_key']) && str_starts_with($wire['table_key'], '['));
+$rt = Message::fromEntry('1795-9', $wire);
+check('线格式往返后 row 无损', $rt->row() === ['id' => 7, 'status' => 'paid']);
+check('线格式往返后 before 无损', $rt->before() === ['id' => 7, 'status' => 'new']);
+check('线格式往返后 tableKey 无损', $rt->tableKey() === ['id']);
+
 $broken = Message::fromEntry('1795-1', [
     'op' => 'insert', 'db' => 'shop', 'tbl' => 'orders', 'pk' => 'shop.orders:8',
     'pos' => 'bin:1', 'ts' => '1795000000', 'data' => '{not json',
@@ -82,6 +96,11 @@ final class FakeStream implements StreamInterface
         foreach ($entries as $id => $fields) {
             $this->pending[] = [(string)$id, $fields];
         }
+    }
+
+    public function type(): string
+    {
+        return 'stream';
     }
 
     public function ensureGroup(string $stream, string $group): void
@@ -288,6 +307,75 @@ try {
     @unlink($script);
     @unlink($bodyFile);
 }
+
+/* ===== Stream / List 双队列 ===== */
+
+// RedisQueue::push 用桩对象记录调用，验证 list 走 LPUSH+JSON、stream 走 XADD
+final class QueueStub extends Redis
+{
+    public array $calls = [];
+    public function __construct() {}
+    public function xAdd(string $key, string $id, array $values, int $maxlen = 0, bool $approx = false, bool $nomkstream = false): Redis|string|false {
+        $this->calls[] = ['xadd', $key, $values];
+        return '1-0';
+    }
+    public function lPush(string $key, mixed ...$elements): Redis|int|false {
+        $this->calls[] = ['lpush', $key, $elements];
+        return count($elements);
+    }
+    public function lTrim(string $key, int $start, int $end): Redis|bool {
+        $this->calls[] = ['ltrim', $key, $start, $end];
+        return true;
+    }
+}
+
+$stub = new QueueStub();
+BinlogRelay\Queue\RedisQueue::push($stub, 'q:s', Message::fromChange($change), 'stream', 1000);
+check('stream 走 XADD', $stub->calls[0][0] === 'xadd');
+check('XADD 字段全为标量', $stub->calls[0][2]['row'] === json_encode($change->row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+
+$stub2 = new QueueStub();
+BinlogRelay\Queue\RedisQueue::push($stub2, 'q:l', Message::fromChange($change), 'list', 1000);
+check('list 走 LPUSH', $stub2->calls[0][0] === 'lpush');
+$payload = $stub2->calls[0][2][0];
+$decoded = json_decode($payload, true);
+check('LPUSH 元素是整条 JSON', is_array($decoded) && isset($decoded['id'], $decoded['row']));
+check('LPUSH 后 LTRIM 裁剪', ($stub2->calls[1][0] ?? '') === 'ltrim');
+check('非法类型退回 stream', BinlogRelay\Queue\RedisQueue::normalizeType('FOO') === 'stream');
+
+// RedisListClient 逻辑：用一个内存桩模拟 Redis 的 List
+final class ListStub extends Redis
+{
+    public array $lists = [];
+    public function __construct() {}
+    public function lPush(string $key, mixed ...$elements): Redis|int|false { $this->lists[$key] ??= []; foreach ($elements as $x) array_unshift($this->lists[$key], $x); return count($this->lists[$key]); }
+    public function rPopLPush(string $srckey, string $dstkey): Redis|string|false {
+        if (empty($this->lists[$srckey])) return false;
+        $v = array_pop($this->lists[$srckey]);
+        $this->lists[$dstkey] ??= []; array_unshift($this->lists[$dstkey], $v);
+        return $v;
+    }
+    public function brPopLPush(string $src, string $dst, int|float $timeout): Redis|string|false { return $this->rPopLPush($src, $dst); }
+    public function lRem(string $key, mixed $value, int $count = 0): Redis|int|false { $arr = $this->lists[$key] ?? []; $rm = 0; foreach ($arr as $i => $x) { if ($x === $value) { unset($arr[$i]); $rm++; break; } } $this->lists[$key] = array_values($arr); return $rm; }
+    public function lLen(string $key): Redis|int|false { return count($this->lists[$key] ?? []); }
+}
+
+$lr = new ListStub();
+$lr->lPush('q', json_encode(['id' => 1]), json_encode(['id' => 2]));
+$client = new BinlogRelay\Consumer\RedisListClient($lr);
+$batch = $client->readGroup('q', '-', 'c1', 10, 0);
+check('List 读到 2 条', is_array($batch) && count($batch) === 2);
+check('List 读取后主队列清空', $lr->lLen('q') === 0);
+check('List 元素转入 processing', $lr->lLen('q:processing') === 2);
+$client->ack('q', '-', array_keys($batch));
+check('ACK 后 processing 清空', $lr->lLen('q:processing') === 0);
+check('List 客户端 type=list', $client->type() === 'list');
+
+$lr2 = new ListStub();
+$lr2->lists['q:processing'] = [json_encode(['id' => 9])];
+$c2 = new BinlogRelay\Consumer\RedisListClient($lr2);
+$reclaimed = $c2->autoClaim('q', '-', 'c1', 60000, 10);
+check('崩溃遗留从 processing 恢复到主队列并取回', count($reclaimed) === 1);
 
 echo $failed === 0 ? "\n全部通过\n" : "\n{$failed} 项失败\n";
 exit($failed === 0 ? 0 : 1);

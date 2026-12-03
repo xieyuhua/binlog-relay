@@ -134,6 +134,49 @@ final readonly class Message
         return $fields;
     }
 
+    /**
+     * 生产端：把逻辑字段降级成 XADD 可接受的线格式
+     *
+     * Redis Stream 的每个字段只能是标量字符串，直接塞数组会被 (string) 转成
+     * 字面量 "Array"（数据当场丢失）。这里把所有嵌套数组（row/before/
+     * table_key/labels/ddl_tables）编码成 JSON，其余值转字符串。
+     *
+     * @param array<string,mixed> $fields Message::fromChange()/fromDdl() 的返回值
+     * @return array<string,string> 可直接交给 XADD 的字段
+     */
+    public static function toStreamFields(array $fields): array
+    {
+        $out = [];
+        foreach ($fields as $k => $v) {
+            if ($v === null) {
+                $out[$k] = '';
+            } elseif (is_array($v)) {
+                // labels 是关联数组，空时编码成 {} 而非 []
+                $payload = $k === 'labels' ? (object)$v : $v;
+                $out[$k] = json_encode($payload, self::JSON_FLAGS)
+                    ?: ($k === 'labels' ? '{}' : '[]');
+            } elseif (is_bool($v)) {
+                $out[$k] = $v ? '1' : '0';
+            } else {
+                $out[$k] = (string)$v;
+            }
+        }
+        return $out;
+    }
+
+    /** 线格式字段 → 数组：兼容已是数组的输入（内存直传/旧调用） */
+    private static function decodeArray(mixed $v): array
+    {
+        if (is_array($v)) {
+            return $v;
+        }
+        if (!is_string($v) || $v === '' || $v === 'null') {
+            return [];
+        }
+        $decoded = json_decode($v, true);
+        return is_array($decoded) ? $decoded : [];
+    }
+
     /** 消费端：Stream entry → Message（兼容旧嵌套格式） */
     public static function fromEntry(string $id, array $fields): self
     {
@@ -142,11 +185,15 @@ final readonly class Message
             return self::fromLegacyEntry($id, $fields);
         }
 
-        $row = is_array($fields['row'] ?? null) ? $fields['row'] : [];
-        $before = is_array($fields['before'] ?? null) ? $fields['before'] : null;
-        $tableKey = is_array($fields['table_key'] ?? null) ? array_values($fields['table_key']) : [];
-        $labels = is_array($fields['labels'] ?? null) ? $fields['labels'] : [];
-        $ddlTables = is_array($fields['ddl_tables'] ?? null) ? array_values($fields['ddl_tables']) : [];
+        // XADD 写入时嵌套字段是 JSON 字符串（见 toStreamFields），这里解回来
+        $row = self::decodeArray($fields['row'] ?? []);
+        $before = array_key_exists('before', $fields) ? self::decodeArray($fields['before']) : null;
+        if ($before === []) {
+            $before = null;
+        }
+        $tableKey = array_values(self::decodeArray($fields['table_key'] ?? []));
+        $labels = self::decodeArray($fields['labels'] ?? []);
+        $ddlTables = array_values(self::decodeArray($fields['ddl_tables'] ?? []));
 
         return new self(
             entryId: $id,

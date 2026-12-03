@@ -245,7 +245,7 @@ final class FullSyncer
     public static function toMessages(array $changes): array
     {
         return array_map(
-            static fn(Change $c) => Message::fromChange($c),
+            static fn(Change $c) => Message::toStreamFields(Message::fromChange($c)),
             $changes
         );
     }

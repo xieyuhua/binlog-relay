@@ -12,6 +12,9 @@ namespace BinlogRelay\Consumer;
  */
 interface StreamInterface
 {
+    /** 队列类型：stream | list（决定死信写入方式与状态展示） */
+    public function type(): string;
+
     public function ensureGroup(string $stream, string $group): void;
 
     /** @return array<string,array<string,string>>|null [id => fields] */

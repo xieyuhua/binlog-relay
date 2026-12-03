@@ -54,13 +54,17 @@ return [
         'database' => (int) env('RELAY_REDIS_DB', 0),
         'timeout'  => 2.0,
 
+        // 队列类型：stream（默认，有 consumer group / ACK）| list（BRPOPLPUSH 可靠消费）
+        'type' => env('RELAY_QUEUE_TYPE', 'stream'),
+
         // 单 topic（简单场景）
         'stream' => env('RELAY_STREAM', 'binlog:events'),
 
         // 多 topic（按表/操作扇出）；配置后忽略上面的 stream
+        // 每条规则可用 'type' => 'list' 单独指定，不写则跟随上面的 redis.type
         // 'topics' => [
         //     ['stream' => 'topic:order',  'tables' => ['orders', 'order_items']],
-        //     ['stream' => 'topic:stock',  'tables' => ['stock', 'stock_log']],
+        //     ['stream' => 'topic:stock',  'tables' => ['stock', 'stock_log'], 'type' => 'list'],
         //     ['stream' => 'topic:search', 'tables' => ['*']],
         //     ['stream' => 'topic:audit',  'tables' => ['orders'], 'ops' => ['delete']],
         //
