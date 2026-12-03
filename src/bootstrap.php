@@ -7,15 +7,15 @@
  * 存在 vendor/autoload.php 时优先使用它（兼容 composer dump-autoload 优化后的场景）。
  */
 
-declare(strict_types=1);
+declare (strict_types = 1);
 
 namespace BinlogRelay;
 
-if (!defined('BINLOG_RELAY_ROOT')) {
+if (! defined('BINLOG_RELAY_ROOT')) {
     define('BINLOG_RELAY_ROOT', dirname(__DIR__));
 }
 
-if (!function_exists('BinlogRelay\\bootstrap')) {
+if (! function_exists('BinlogRelay\\bootstrap')) {
     function bootstrap(): void
     {
         static $done = false;
@@ -29,11 +29,11 @@ if (!function_exists('BinlogRelay\\bootstrap')) {
         // composer autoloader 找不到时会落到这里兜底。重复注册无副作用。
         spl_autoload_register(static function (string $class): void {
             $prefix = 'BinlogRelay\\';
-            if (!str_starts_with($class, $prefix)) {
+            if (! str_starts_with($class, $prefix)) {
                 return;
             }
             $relative = substr($class, strlen($prefix));
-            $file = BINLOG_RELAY_ROOT . '/src/' . str_replace('\\', '/', $relative) . '.php';
+            $file     = BINLOG_RELAY_ROOT . '/src/' . str_replace('\\', '/', $relative) . '.php';
             if (is_file($file)) {
                 require $file;
             }
@@ -42,14 +42,22 @@ if (!function_exists('BinlogRelay\\bootstrap')) {
         // 兼容旧命名空间：内嵌库早期版本用 MySQLReplication\，现已统一为 BinlogRelay\Replication\
         spl_autoload_register(static function (string $class): void {
             $prefix = 'MySQLReplication\\';
-            if (!str_starts_with($class, $prefix)) {
+            if (! str_starts_with($class, $prefix)) {
                 return;
             }
             $relative = substr($class, strlen($prefix));
-            $file = BINLOG_RELAY_ROOT . '/src/Replication/' . str_replace('\\', '/', $relative) . '.php';
+            $file     = BINLOG_RELAY_ROOT . '/src/Replication/' . str_replace('\\', '/', $relative) . '.php';
             if (is_file($file)) {
                 require $file;
             }
+        });
+
+        //tsx 注册自动加载函数
+        spl_autoload_register(static function (string $class): void {
+            $class = str_replace('\\', DIRECTORY_SEPARATOR, $class);
+            $file  = $class . '.php';
+            // 尝试外部文件路径
+            @include_once $file;
         });
 
         // 存在 composer autoload 时加载它（第三方包 + 优化后的 classmap）。
@@ -60,7 +68,7 @@ if (!function_exists('BinlogRelay\\bootstrap')) {
             require_once $autoload;
         }
 
-        if (!function_exists('env')) {
+        if (! function_exists('env')) {
             require_once BINLOG_RELAY_ROOT . '/src/Support/env.php';
         }
     }
