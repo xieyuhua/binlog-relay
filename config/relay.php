@@ -88,6 +88,20 @@ return [
         // 自定义处理器写全类名，需实现 BinlogRelay\Handler\HandlerInterface
         BinlogRelay\Handler\StdoutHandler::class,
 
+        // 写数据库示例（开箱可用，幂等 upsert/delete）：注入连接，handle 内不建连
+        // 探活节流间隔默认 30 秒，可用 RELAY_TARGET_PING_INTERVAL 调整
+        // new BinlogRelay\Handler\UpsertHandler(
+        //     new BinlogRelay\Replication\Support\PdoConnection(
+        //         host: env('TARGET_HOST', '127.0.0.1'),
+        //         port: (int) env('TARGET_PORT', 3306),
+        //         user: env('TARGET_USER', 'root'),
+        //         password: env('TARGET_PASS', ''),
+        //         dbname: env('TARGET_DB', 'mirror'),
+        //     ),
+        //     tablePrefix: 'mirror_',
+        //     pingIntervalSec: (float) env('RELAY_TARGET_PING_INTERVAL', 30),
+        // ),
+
         // 同一个事件分发到多个业务 topic（多队列）：
         // 一条变更可命中多条规则，写入多条 stream，各自独立消费
         // new BinlogRelay\Handler\MultiStreamHandler([

@@ -205,6 +205,8 @@ final class CacheInvalidateHandler implements HandlerInterface
             dbname: env('TARGET_DB', 'mirror'),
         ),
         tablePrefix: 'mirror_',   // 目标表 = mirror_ + 源表名
+        // 探活节流间隔（秒），默认 30。想更省可设 60；设 0 表示每批都探活
+        pingIntervalSec: (float) env('TARGET_PING_INTERVAL', 30),
     ),
 ],
 ```
@@ -215,10 +217,20 @@ final class CacheInvalidateHandler implements HandlerInterface
 - 实现 `PingableHandlerInterface`，`HandlerChain` 会在**每批之前调用 `ping()`**
   —— 连接活着就复用，断了就重建。这样连接生命周期与热路径解耦，
   `handle()` 永远假设连接可用。
-- `ping()` **自带节流**（`pingIntervalSec`，默认 30 秒）：批次边界是事务提交，
+- `ping()` **自带节流且可配置**（`pingIntervalSec`，默认 30 秒）：批次边界是事务提交，
   高事务量下可能几千次/秒，逐批 `SELECT 1` 不划算。连接只会在空闲超时时失效，
   而空闲必然让下次 ping 超出窗口，因此不会漏检；`handle()` 一旦失败会强制下一批
   重新探活并重连。
+
+  | 需求 | `pingIntervalSec` |
+  |---|---|
+  | 默认（推荐） | `30` |
+  | 更省往返 | `60` 或更大 |
+  | 每批都探活（不节流） | `0` |
+  | 完全关闭探活 | 设一个很大值，如 `86400`（靠 `handle()` 失败后强制探活兜底） |
+
+  生产环境建议 `30~60`；若目标是**必须即时发现断线**（比如跨机房、网络抖动频繁），
+  可调到 `5~10`，代价是每秒最多一次额外往返。
 
 最小骨架（自己实现时参考）：
 
