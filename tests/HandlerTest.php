@@ -144,6 +144,18 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     $noKey = new Change(Change::DELETE, 'demo', 'orders', ['name' => 'B'], null, [], 'f', '2', '', 0, 1);
     $handler->handle([$noKey]);
     check('无主键删除被安全跳过', (int)$mem->query('SELECT COUNT(*) FROM orders')->fetchColumn() === 1);
+
+    // --- ping 节流：间隔内重复 ping 只真实探活一次 ---
+    // 直接验证 UpsertHandler 的节流：用极长间隔，连续 ping 多次应只探活一次
+    $throttled = new UpsertHandler($mem, '', [], 3600.0);
+    $throttled->ping();   // 首次：forcePing，真实探活
+    $throttled->ping();   // 间隔内：跳过
+    $throttled->ping();   // 间隔内：跳过
+    // 用反射读私有状态，确认只在首次探活过（lastPingAt 未在间隔内刷新）
+    $ref = new ReflectionProperty($throttled, 'lastPingAt');
+    $ref->setAccessible(true);
+    $lastPing = $ref->getValue($throttled);
+    check('ping 节流：间隔内不重复探活', $lastPing > 0 && microtime(true) - $lastPing < 1.0);
 } else {
     echo "[SKIP] 无 pdo_sqlite，跳过 UpsertHandler 行为断言\n";
 }

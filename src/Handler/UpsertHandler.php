@@ -15,7 +15,8 @@ use RuntimeException;
  * 设计要点：
  * - 连接作为构造参数注入，进程内复用，不在 handle() 里建连
  * - handle() 只跑 SQL；连接探活/重连交给批次边界的 ping()
- * - 实现 PingableHandlerInterface，HandlerChain 会在每批前调用 ping()
+ * - 实现 PingableHandlerInterface，HandlerChain 会在每批前调用 ping()；
+ *   ping() 自带节流（默认 30s 一次），高事务量下不会逐批往返
  *
  * 崩溃后会重放最后一批，所以写入必须幂等：这里用 ON DUPLICATE KEY UPDATE。
  *
@@ -31,6 +32,8 @@ use RuntimeException;
  *               dbname: env('TARGET_DB', 'mirror'),
  *           ),
  *           tablePrefix: 'mirror_',
+ *           // 可选：探活节流间隔，默认 30 秒。0 表示每批都探活（不推荐）
+ *           pingIntervalSec: 30.0,
  *       ),
  *   ],
  *
@@ -41,22 +44,44 @@ use RuntimeException;
  */
 final class UpsertHandler implements PingableHandlerInterface
 {
+    /** 上次真实探活时间 */
+    private float $lastPingAt = 0.0;
+
+    /** 是否强制下次真实探活（首次 / handle 失败后置位） */
+    private bool $forcePing = true;
+
     /**
      * @param PDO|PdoConnection $db          目标库连接（复用，不做延迟建连）
      * @param string            $tablePrefix 目标表前缀，空串表示与源表同名
      * @param array<string,list<string>> $tableKey 覆盖定位键：表名 => 主键列。
      *        留空时用 Change::tableKey（来自 binlog 的表结构）。
+     * @param float             $pingIntervalSec 探活节流间隔（秒）。批次边界是事务提交，
+     *        高事务量下可能几千次/秒，逐批 SELECT 1 不划算；限制为每 N 秒最多探活一次。
+     *        连接只会在空闲超时时失效，而空闲必然使下次 ping 超出该窗口，因此不会漏检。
      */
     public function __construct(
         private readonly PDO|PdoConnection $db,
         private readonly string $tablePrefix = '',
         private readonly array $tableKey = [],
+        private readonly float $pingIntervalSec = 30.0,
     ) {
     }
 
-    /** 批次边界探活：PdoConnection 自带断线重连；裸 PDO 只做 SELECT 1 */
+    /**
+     * 批次边界探活（带节流）：PdoConnection 自带断线重连；裸 PDO 只做 SELECT 1。
+     *
+     * - 距上次探活不足 pingIntervalSec 且未强制 → 跳过，省一次往返
+     * - handle() 抛异常后置 forcePing，下一批必定真实探活并重连
+     */
     public function ping(): void
     {
+        $now = microtime(true);
+        if (!$this->forcePing && $now - $this->lastPingAt < $this->pingIntervalSec) {
+            return;
+        }
+        $this->lastPingAt = $now;
+        $this->forcePing = false;
+
         if ($this->db instanceof PdoConnection) {
             $this->db->ping();
             return;
@@ -95,6 +120,8 @@ final class UpsertHandler implements PingableHandlerInterface
             }
             $pdo->commit();
         } catch (\Throwable $e) {
+            // 失败可能是连接断了：强制下一批先真实探活并重连，再退出重放
+            $this->forcePing = true;
             $pdo->rollBack();
             throw $e;   // 抛出即停止推进点位，重启后重放
         }

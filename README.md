@@ -215,6 +215,10 @@ final class CacheInvalidateHandler implements HandlerInterface
 - 实现 `PingableHandlerInterface`，`HandlerChain` 会在**每批之前调用 `ping()`**
   —— 连接活着就复用，断了就重建。这样连接生命周期与热路径解耦，
   `handle()` 永远假设连接可用。
+- `ping()` **自带节流**（`pingIntervalSec`，默认 30 秒）：批次边界是事务提交，
+  高事务量下可能几千次/秒，逐批 `SELECT 1` 不划算。连接只会在空闲超时时失效，
+  而空闲必然让下次 ping 超出窗口，因此不会漏检；`handle()` 一旦失败会强制下一批
+  重新探活并重连。
 
 最小骨架（自己实现时参考）：
 
