@@ -190,58 +190,61 @@ final class CacheInvalidateHandler implements HandlerInterface
 
 ### 5.2 写数据库（幂等示例）
 
-崩溃后会重放最后一批，**handler 必须幂等**：
+崩溃后会重放最后一批，**handler 必须幂等**。开箱可用的实现见
+[`src/Handler/UpsertHandler.php`](src/Handler/UpsertHandler.php)，直接注册即可：
 
 ```php
-final class UpsertHandler implements HandlerInterface
+'handlers' => [
+    new BinlogRelay\Handler\UpsertHandler(
+        // 推荐注入自带 ping()（断线重连）的 PdoConnection
+        new BinlogRelay\Replication\Support\PdoConnection(
+            host: env('TARGET_HOST', '127.0.0.1'),
+            port: (int) env('TARGET_PORT', 3306),
+            user: env('TARGET_USER', 'root'),
+            password: env('TARGET_PASS', ''),
+            dbname: env('TARGET_DB', 'mirror'),
+        ),
+        tablePrefix: 'mirror_',   // 目标表 = mirror_ + 源表名
+    ),
+],
+```
+
+它实现两个关键约定：
+
+- `handle()` 里**只跑 SQL，不建立连接**；连接在构造时注入、进程内复用。
+- 实现 `PingableHandlerInterface`，`HandlerChain` 会在**每批之前调用 `ping()`**
+  —— 连接活着就复用，断了就重建。这样连接生命周期与热路径解耦，
+  `handle()` 永远假设连接可用。
+
+最小骨架（自己实现时参考）：
+
+```php
+final class MyHandler implements PingableHandlerInterface
 {
-    public function __construct(private \PDO $pdo) {}
+    public function __construct(private \PDO $pdo) {}   // 注入，不在此连库
+
+    public function ping(): void
+    {
+        $this->pdo->query('SELECT 1');                  // 批次边界探活
+    }
 
     public function handle(array $changes): void
     {
         $this->pdo->beginTransaction();
         try {
-            foreach ($changes as $c) {
-                match ($c->op) {
-                    Change::INSERT, Change::UPDATE => $this->upsert($c),
-                    Change::DELETE => $this->delete($c),
-                };
-            }
+            // ... upsert / delete（用 ON DUPLICATE KEY UPDATE 保证幂等）...
             $this->pdo->commit();
         } catch (\Throwable $e) {
             $this->pdo->rollBack();
             throw $e;   // 抛出即停止推进点位，重启后重放
         }
     }
-
-    private function upsert(Change $c): void
-    {
-        // 推荐：ON DUPLICATE KEY UPDATE，重放天然幂等
-        $cols = array_keys($c->row);
-        $sql = sprintf(
-            'INSERT INTO mirror.%s (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s',
-            $c->table,
-            implode(',', array_map(fn($x) => "`$x`", $cols)),
-            implode(',', array_fill(0, count($cols), '?')),
-            implode(',', array_map(fn($x) => "`$x`=VALUES(`$x`)", $cols))
-        );
-        $this->pdo->prepare($sql)->execute(array_values($c->row));
-    }
-
-    private function delete(Change $c): void
-    {
-        $where = implode(' AND ', array_map(fn($k) => "`$k`=?", $c->tableKey));
-        $vals = array_map(fn($k) => $c->row[$k] ?? null, $c->tableKey);
-        $this->pdo->prepare("DELETE FROM mirror.{$c->table} WHERE $where")->execute($vals);
-    }
 }
 ```
 
-带构造参数的 handler 需要工厂，可在 `HandlerChain` 里注册实例：
-
-```php
-$chain->build([new UpsertHandler($pdo)]);
-```
+> **不要在 `handle()` 里 `new PDO` 或连库。** 连接建立应发生在构造/注入阶段，
+> 探活重连交给 `ping()`（批次边界）；`handle()` 只做业务写入。否则一次断线
+> 会被当成业务异常，且重连逻辑会散落到每个 handler。
 
 ---
 

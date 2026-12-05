@@ -44,6 +44,12 @@ final class HandlerChain implements HandlerInterface
             return;
         }
         foreach ($this->handlers as $handler) {
+            // 批次边界探活：把连接建立/重连从热路径 handle() 里移出来。
+            // 只对声明了 PingableHandlerInterface 的 handler 生效，其它不受影响。
+            if ($handler instanceof PingableHandlerInterface) {
+                $handler->ping();
+            }
+
             $start = microtime(true);
             $handler->handle($changes);
             $cost = (microtime(true) - $start) * 1000;

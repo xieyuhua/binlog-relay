@@ -30,6 +30,8 @@ final class PdoConnection
         private readonly string $user,
         private readonly string $password,
         private readonly string $charset = 'utf8mb4',
+        /** 目标库名；为 null 时不指定（用连接的默认库） */
+        private readonly ?string $dbname = null,
     ) {
         $this->pdo = $this->connect();
     }
@@ -37,6 +39,9 @@ final class PdoConnection
     private function connect(): PDO
     {
         $dsn = sprintf('mysql:host=%s;port=%d;charset=%s', $this->host, $this->port, $this->charset);
+        if ($this->dbname !== null && $this->dbname !== '') {
+            $dsn .= ';dbname=' . $this->dbname;
+        }
         try {
             return new PDO($dsn, $this->user, $this->password, [
                 PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,

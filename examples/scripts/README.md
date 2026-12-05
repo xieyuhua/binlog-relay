@@ -95,34 +95,39 @@ RELAY_CONFIG=./config/relay.php ./relay start
 namespace BinlogRelay\Handler;
 
 use BinlogRelay\Event\Change;
+use BinlogRelay\Handler\PingableHandlerInterface;
 
-final class OrderSyncHandler implements HandlerInterface
+final class OrderSyncHandler implements PingableHandlerInterface
 {
-    private \PDO $pdo;
+    // 注入连接，不在构造里 new；连接复用、生命周期交给注入方
+    public function __construct(private readonly \PDO $pdo) {}
 
-    public function __construct()
+    // 批次边界探活：HandlerChain 每批前调用，断了由注入方重连
+    public function ping(): void
     {
-        // 用 env() 读取配置，打包后依然有效
-        $this->pdo = new \PDO(
-            (string)env('TARGET_DSN', 'mysql:host=127.0.0.1;dbname=mirror'),
-            (string)env('TARGET_USER', 'root'),
-            (string)env('TARGET_PASS', '')
-        );
+        $this->pdo->query('SELECT 1');
     }
 
     public function handle(array $changes): void
     {
-        // ...
+        // 只跑 SQL，不连库……
     }
 }
 ```
 
 ```php
-// config/relay.php
+// config/relay.php —— 带依赖的 handler 直接注册实例
 'handlers' => [
-    BinlogRelay\Handler\OrderSyncHandler::class,   // 类名即可，框架自动 new
+    new BinlogRelay\Handler\OrderSyncHandler(
+        new \PDO((string)env('TARGET_DSN', 'mysql:host=127.0.0.1;dbname=mirror'),
+            (string)env('TARGET_USER', 'root'), (string)env('TARGET_PASS', ''),
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION])
+    ),
 ],
 ```
+
+> 若希望 `ping()` 自动重建连接，注入 `BinlogRelay\Replication\Support\PdoConnection`
+> 而不是裸 `\PDO`（它自带 `ping()`）。详见主 README 5.2。
 
 **脚本 vs 自定义类**：
 

@@ -15,7 +15,9 @@ require __DIR__ . '/../src/bootstrap.php';
 use BinlogRelay\Event\Change;
 use BinlogRelay\Handler\HandlerChain;
 use BinlogRelay\Handler\HandlerInterface;
+use BinlogRelay\Handler\PingableHandlerInterface;
 use BinlogRelay\Handler\RedisStreamHandler;
+use BinlogRelay\Handler\UpsertHandler;
 use BinlogRelay\Support\Logger;
 
 $failed = 0;
@@ -83,6 +85,68 @@ try {
     $thrown = $e->getMessage() === 'boom';
 }
 check('异常向上抛且不执行后续 handler', $thrown && $order === []);
+
+// --- PingableHandlerInterface：批次边界先 ping 再 handle ---
+$log = [];
+$pingable = new class($log) implements PingableHandlerInterface {
+    /** @param array<int,string> $log */
+    public function __construct(private array &$log) {}
+    public function ping(): void { $this->log[] = 'ping'; }
+    public function handle(array $changes): void { $this->log[] = 'handle'; }
+};
+$plain = new class($log) implements HandlerInterface {
+    /** @param array<int,string> $log */
+    public function __construct(private array &$log) {}
+    public function handle(array $changes): void { $this->log[] = 'plain'; }
+};
+$chain3 = new HandlerChain(new Logger('error'));
+$chain3->build([$pingable, $plain]);
+$chain3->handle(makeChanges(1));
+check('每批先 ping 再 handle，普通 handler 不 ping', $log === ['ping', 'handle', 'plain'], json_encode($log));
+
+// ping 抛异常时该批不进入 handle（点位不推进）
+$boomPing = new class($log) implements PingableHandlerInterface {
+    /** @param array<int,string> $log */
+    public function __construct(private array &$log) {}
+    public function ping(): void { throw new RuntimeException('db down'); }
+    public function handle(array $changes): void { $this->log[] = 'should-not-run'; }
+};
+$log = [];
+$chain4 = new HandlerChain(new Logger('error'));
+$chain4->build([$boomPing]);
+$caught = false;
+try {
+    $chain4->handle(makeChanges(1));
+} catch (RuntimeException $e) {
+    $caught = $e->getMessage() === 'db down';
+}
+check('ping 失败阻断该批 handle', $caught && $log === [], json_encode($log));
+
+// --- UpsertHandler：用 SQLite 内存库验证分组 + 按主键删除 ---
+// upsert 使用 MySQL 专有的 ON DUPLICATE KEY UPDATE，SQLite 无法执行，
+// 因此这里只覆盖通用 SQL 的删除路径（upsert 逻辑由集成环境验证）。
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $mem = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    $mem->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT)');
+    $mem->exec("INSERT INTO orders (id, name) VALUES (1,'A'),(2,'B'),(3,'C')");
+    $handler = new UpsertHandler($mem);
+
+    $del = static fn(int $id) => new Change(
+        Change::DELETE, 'demo', 'orders', ['id' => $id], null, ['id'], 'f', '1', '', 0, 1
+    );
+
+    // 一批里混合多表/多行，验证按表分组后的删除
+    $handler->handle([$del(1), $del(3)]);
+    $ids = $mem->query('SELECT id FROM orders ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+    check('delete 按主键批量删除', $ids === [2], json_encode($ids));
+
+    // 无键删除：定位不到，安全跳过而非误删
+    $noKey = new Change(Change::DELETE, 'demo', 'orders', ['name' => 'B'], null, [], 'f', '2', '', 0, 1);
+    $handler->handle([$noKey]);
+    check('无主键删除被安全跳过', (int)$mem->query('SELECT COUNT(*) FROM orders')->fetchColumn() === 1);
+} else {
+    echo "[SKIP] 无 pdo_sqlite，跳过 UpsertHandler 行为断言\n";
+}
 
 // --- RedisStreamHandler：pipeline 与失败传播 ---
 $redisAvailable = false;
